@@ -39,8 +39,9 @@
 // never drifts empty or full (no mic packets: paced by this PC's clock).
 // MOX (high-priority byte 4 bit 1) is set while there's waveform, and held
 // MOX_HANG_S through a gap (zeros sent) so the T/R relay doesn't chatter.
-// I and Q go out swapped, as hpsdr1.h's (as I, Q the transmitted spectrum
-// came out mirrored there; piHPSDR treats both protocols alike).
+// I then Q, as the protocol says: unlike hpsdr1.h's protocol 1 radios (which
+// needed them swapped), an ANAN-7000DLE MkII sent Q, I came out mirrored (the
+// waterfall ID read backwards on air; its receive side is the right way round).
 // The PA: off unless asked for (--hpsdr-pa: general packet byte 58, the
 // Alex T/R relay bits, both ADCs fully attenuated while keyed). With it off
 // the T/R relay stays at RX: no RF reaches the antenna jacks. Drive: --tx-gain
@@ -521,12 +522,12 @@ private:
         if (!keyed) return;                // (unkeyed: nothing to send)
         unsigned char b[4 + 6 * TX_POINTS] = {};
         for (int i = 0; i < TX_POINTS; ++i) {
-            // sent Q, I (see the top)
+            // I then Q (see the top)
             int32_t iv = (int32_t)std::lround(std::max(-1.0f, std::min(1.0f, pts[i].real())) * 8388607.0f);
             int32_t qv = (int32_t)std::lround(std::max(-1.0f, std::min(1.0f, pts[i].imag())) * 8388607.0f);
             unsigned char* o = b + 4 + 6 * i;
-            o[0] = (unsigned char)(qv >> 16); o[1] = (unsigned char)(qv >> 8); o[2] = (unsigned char)qv;
-            o[3] = (unsigned char)(iv >> 16); o[4] = (unsigned char)(iv >> 8); o[5] = (unsigned char)iv;
+            o[0] = (unsigned char)(iv >> 16); o[1] = (unsigned char)(iv >> 8); o[2] = (unsigned char)iv;
+            o[3] = (unsigned char)(qv >> 16); o[4] = (unsigned char)(qv >> 8); o[5] = (unsigned char)qv;
         }
         send(b, sizeof b, seq_iq_, TX_IQ_PORT);
     }
