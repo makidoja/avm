@@ -19,6 +19,7 @@
 // match the Python's (c++/test_avm_rx.py).
 #include "modem_rx.cpp"
 #include "hpsdr1.h"
+#include "hpsdr2.h"
 #include "net_radios.h"
 #include "tdd.h"
 #include "sdr.h"
@@ -1939,6 +1940,17 @@ struct Engine {
                 auto* h = new hpsdr1::RxSource;
                 radio.reset(h);
                 if (!h->open(a.uri, a.rf_freq, 1.3 * a.occupancy * 1e3, a.rx_gain, a.gain_file, a.freq_offset_file)) {
+                    avm_logf("ERROR: %s\n", h->error.c_str());
+                    radio.reset();
+                    return false;
+                }
+                capture_fs = h->rate;
+                a.lo_offset_hz = 0;     // its DDC centres the signal
+            } else if (a.sdr == "hpsdr2") {    // protocol 2 over the network (ANAN-7000DLE / 8000DLE, 10/100/200D, G2): hpsdr2.h
+                auto* h = new hpsdr2::RxSource;
+                radio.reset(h);
+                if (!h->open(a.uri, a.rf_freq, 1.3 * a.occupancy * 1e3, a.rx_gain, a.antenna, a.gain_file,
+                             a.freq_offset_file)) {
                     avm_logf("ERROR: %s\n", h->error.c_str());
                     radio.reset();
                     return false;

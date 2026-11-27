@@ -532,7 +532,7 @@ void radioRange(const QString& d, double* lo, double* hi) {
     struct R { const char* d; double lo, hi; };
     static const R ranges[] = {{"pluto", 70, 6000},     {"lime", 0.1, 3800},     {"rtlsdr", 24, 1766},
                                {"airspy", 24, 1800},    {"airspyhf", 0.01, 260}, {"sdrplay", 0.001, 2000},
-                               {"virtual", 0.001, 6000}, {"kiwi", 0.01, 32},     {"hpsdr", 0.01, 55},
+                               {"virtual", 0.001, 6000}, {"kiwi", 0.01, 32},     {"hpsdr", 0.01, 55},     {"hpsdr2", 0.01, 55},
                                {"hackrf", 1, 6000}};
     *lo = 70;
     *hi = 6000;
@@ -543,7 +543,8 @@ void radioRange(const QString& d, double* lo, double* hi) {
 QString radioName(const QString& d) {
     static const QMap<QString, QString> names = {{"pluto", "PlutoSDR"}, {"lime", "LimeSDR"}, {"rtlsdr", "RTL-SDR"},
                                                  {"airspy", "Airspy"},  {"airspyhf", "Airspy HF+"},
-                                                 {"sdrplay", "SDRplay"}, {"hackrf", "HackRF"}, {"virtual", "Virtual radio"}};
+                                                 {"sdrplay", "SDRplay"}, {"hackrf", "HackRF"}, {"hpsdr", "HPSDR"},
+                                                 {"hpsdr2", "HPSDR (protocol 2)"}, {"virtual", "Virtual radio"}};
     return names.value(d, d);
 }
 
@@ -552,8 +553,8 @@ const char* RadioPicker::VIRTUAL_LABEL = "Virtual radio (this machine, no hardwa
 // the radios connected now: libavm's search, "driver\tlabel\turi" lines
 // openHPSDR radios on the network (hpsdr_source.discover): protocol 2 (ANAN) and
 // protocol 1 (Hermes-Lite 2, Radioberry) discovery broadcast, answers for ~0.6 s.
-// [(ip, board name, busy)]; run on the picker's worker thread (blocking sockets)
-static QList<std::tuple<QString, QString, bool>> discoverHpsdr() {
+// [(ip, board name, busy, protocol 2)]; run on the picker's worker thread (blocking sockets)
+static QList<std::tuple<QString, QString, bool, bool>> discoverHpsdr() {
     static const QMap<int, QString> p1 = {{0, "Metis"}, {1, "Hermes"}, {2, "Griffin"}, {4, "Angelia"},
                                           {5, "Orion"}, {6, "Hermes Lite"}, {10, "Orion MkII"}};
     static const QMap<int, QString> p2 = {{0, "Atlas"}, {1, "Hermes"}, {2, "Hermes II"}, {3, "Angelia"},
@@ -571,7 +572,7 @@ static QList<std::tuple<QString, QString, bool>> discoverHpsdr() {
         sk.writeDatagram(d2, a, 1024);
         sk.writeDatagram(d1, a, 1024);
     }
-    QMap<QString, std::tuple<QString, QString, bool>> found;
+    QMap<QString, std::tuple<QString, QString, bool, bool>> found;
     QElapsedTimer t;
     t.start();
     while (t.elapsed() < 600) {
@@ -581,10 +582,10 @@ static QList<std::tuple<QString, QString, bool>> discoverHpsdr() {
             QByteArray d = g.data();
             QString ip = QHostAddress(g.senderAddress().toIPv4Address()).toString();
             if (d.size() >= 12 && d.startsWith(QByteArray(4, 0)) && (d[4] == 2 || d[4] == 3))       // protocol 2
-                found[ip] = {ip, p2.value((uchar)d[11], QString("board %1").arg((uchar)d[11])), d[4] == 3};
+                found[ip] = {ip, p2.value((uchar)d[11], QString("board %1").arg((uchar)d[11])), d[4] == 3, true};
             else if (d.size() >= 11 && (uchar)d[0] == 0xEF && (uchar)d[1] == 0xFE && (d[2] == 2 || d[2] == 3) &&
                      !found.contains(ip))                                                          // protocol 1
-                found[ip] = {ip, p1.value((uchar)d[10], QString("board %1").arg((uchar)d[10])), d[2] == 3};
+                found[ip] = {ip, p1.value((uchar)d[10], QString("board %1").arg((uchar)d[10])), d[2] == 3, false};
         }
     }
     return found.values();
@@ -625,10 +626,12 @@ static QStringList findRadios(bool rx, QMap<QString, QPair<QString, QString>>* m
             (*meaning)[f[1]] = {f[0], f.value(2)};
         }
     }
-    for (const auto& [ip, board, busy] : discoverHpsdr()) {     // (TX: protocol 1 ones, avm_tx's hpsdr1.h)
-        QString l = QString("HPSDR %1 %2").arg(board, ip) + (busy ? " (in use)" : "");
+    // protocol 1 (hpsdr1.h: RX and TX) and protocol 2 (hpsdr2.h: RX only so far, so not offered for TX)
+    for (const auto& [ip, board, busy, p2] : discoverHpsdr()) {
+        if (p2 && !rx) continue;
+        QString l = QString("HPSDR %1 %2").arg(board, ip) + (p2 ? " (P2)" : "") + (busy ? " (in use)" : "");
         labels << l;
-        (*meaning)[l] = {"hpsdr", ip};
+        (*meaning)[l] = {p2 ? "hpsdr2" : "hpsdr", ip};
     }
     if (rx) {   // a KiwiSDR on the network: the one set in Config (Receiver)
         QString kiwi = settings().value("kiwi_server").toString().trimmed();
@@ -669,7 +672,7 @@ QString RadioPicker::shown(const QString&) const {
     if (driver_ == "pluto" && uri_.startsWith("ip:")) return "Pluto IP";
     static const QMap<QString, QString> shortName = {{"pluto", "Pluto"}, {"lime", "Lime"}, {"rtlsdr", "RTL"},
                                                      {"airspy", "Airspy"}, {"airspyhf", "HF+"},
-                                                     {"sdrplay", "SDRplay"}, {"hpsdr", "HPSDR"}, {"kiwi", "Kiwi"}, {"hackrf", "HackRF"},
+                                                     {"sdrplay", "SDRplay"}, {"hpsdr", "HPSDR"}, {"hpsdr2", "HPSDR P2"}, {"kiwi", "Kiwi"}, {"hackrf", "HackRF"},
                                                      {"virtual", "Virtual"}};
     return shortName.value(driver_, driver_);
 }

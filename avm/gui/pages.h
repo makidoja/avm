@@ -91,7 +91,7 @@ int fragmentSize(double khz);
 void applyModeType(Segmented* mode, Segmented* bw, Segmented* mod);
 void enforceModeLimits(Segmented* mode, Segmented* bw, Segmented* mod);
 // a radio row: frequency, radio and (with a LimeSDR) its port, side by side
-QWidget* radioRow(RadioPicker* radio, Picker* port);
+QWidget* radioRow(RadioPicker* radio, Picker* port, Picker* port2 = nullptr);
 
 // Shared settings (QSettings: the registry on Windows, ~/.config on Linux;
 // an INI file instead after setSettingsFile, before the first use)
@@ -182,6 +182,7 @@ private:
     FreqButton* freq_;
     RadioPicker* radio_pick_;
     Picker* port_;            // the LimeSDR's antenna port (shown with a Lime)
+    Picker* ant_;             // an ANAN's (protocol 2) antenna, ANT1-3 (shown with one)
     Stepper* gain_;
     Stepper* ppm_;            // RTL-SDR crystal correction (shown with an RTL-SDR)
     Stepper* offset_;         // live receive offset, kHz (its step follows the mode type)

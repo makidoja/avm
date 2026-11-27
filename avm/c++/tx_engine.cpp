@@ -816,6 +816,10 @@ struct Engine {
                 vradio_.reset(new vradio::TxSink(a.rf_freq, a.sample_rate ? a.sample_rate : m.fs));
                 return true;
             }
+            if (a.sdr == "hpsdr2") {    // protocol 2 (ANAN): receive only so far (hpsdr2.h)
+                avm_logf("ERROR: HPSDR protocol 2 (ANAN) radios can receive only in this version -- no TX yet\n");
+                return false;
+            }
             if (a.sdr == "hpsdr") {     // protocol 1 over the network: its TX IQ is always 48 kS/s
                 hradio_.reset(new hpsdr1::TxSink);
                 if (!hradio_->open(a.uri, a.rf_freq, a.tx_gain, a.gain_file)) {

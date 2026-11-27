@@ -475,7 +475,7 @@ int fragmentSize(double khz) {
 }
 
 // the radio and (a LimeSDR's) its port, a row above the frequency's
-QWidget* radioRow(RadioPicker* radio, Picker* port) {
+QWidget* radioRow(RadioPicker* radio, Picker* port, Picker* port2) {
     auto* w = new QWidget;
     w->setObjectName("seg");
     auto* lay = new QHBoxLayout(w);
@@ -483,12 +483,15 @@ QWidget* radioRow(RadioPicker* radio, Picker* port) {
     lay->setSpacing(ui.px(4));
     lay->addWidget(radio, 3);
     lay->addWidget(port, 2);
+    if (port2) lay->addWidget(port2, 2);
     return w;
 }
 
 // LimeSDR antenna ports (touch_widgets.LIME_PORTS); "Auto" picks by frequency
 static const QStringList LIME_TX_PORTS = {"Auto", "BAND1", "BAND2"};
 static const QStringList LIME_RX_PORTS = {"Auto", "LNAL", "LNAW", "LNAH"};
+// an ANAN's (protocol 2) antenna jacks
+static const QStringList HPSDR_ANTENNAS = {"ANT1", "ANT2", "ANT3"};
 static const double DEFAULT_FREQ_HZ = 146.5e6;
 // Portsdown 4's band codes for its direct bands (50, 71, 146 MHz, 70, 23, 13, 9 cm)
 #define BAND_GPIO_DEFAULT "8,0,1,2,3,11,13"
@@ -500,16 +503,18 @@ static QStringList radioArgs(const QString& dir, double khz, double hz, bool loO
     QString sdr = s.value(dir + "/radio", "virtual").toString();
     QStringList a = {"--sdr", sdr, "--rf-freq", QString::number(hz, 'f', 0)};
     // (an HPSDR radio's own DDC centres the signal: no LO offset)
-    if (sdr != "virtual" && sdr != "hpsdr" && sdr != "kiwi" && loOffset) a << "--lo-offset-hz" << QString::number(offsetHz >= 0 ? offsetHz : loOffsetHz(khz), 'f', 0);
+    if (sdr != "virtual" && sdr != "hpsdr" && sdr != "hpsdr2" && sdr != "kiwi" && loOffset) a << "--lo-offset-hz" << QString::number(offsetHz >= 0 ? offsetHz : loOffsetHz(khz), 'f', 0);
     QString uri = s.value(dir + "/uri").toString();
-    if ((sdr == "pluto" || sdr == "hpsdr") && !uri.isEmpty()) a << "--pluto-uri" << uri;
+    if ((sdr == "pluto" || sdr == "hpsdr" || sdr == "hpsdr2") && !uri.isEmpty()) a << "--pluto-uri" << uri;
     QString port = s.value(dir + "/port", "Auto").toString();
     if (sdr == "lime" && port != "Auto") a << "--sdr-antenna" << port;
+    // an ANAN (protocol 2): its antenna, ANT1-3
+    if (sdr == "hpsdr2") a << "--sdr-antenna" << s.value(dir + "/hpsdr_ant", "ANT1").toString();
     // a LimeRFE (Config, Lime RFE): its band, ports and mode set by the modems -- on a
     // LimeSDR's header, or over its own USB with any SoapySDR radio (a Pluto too)
     const bool rfeUsb = s.value("rfe/link", "i2c").toString() == "usb";
     if (s.value("rfe/on", false).toBool() &&
-        (sdr == "lime" || (rfeUsb && sdr != "virtual" && sdr != "hpsdr" && sdr != "kiwi"))) {
+        (sdr == "lime" || (rfeUsb && sdr != "virtual" && sdr != "hpsdr" && sdr != "hpsdr2" && sdr != "kiwi"))) {
         QString r = QString("%1,%2,%3,%4").arg(s.value("rfe/tx_port", "1").toString(),
                                                s.value("rfe/notch", false).toBool() ? "1" : "0",
                                                s.value("rfe/atten_db", "0").toString(),
@@ -663,6 +668,7 @@ RxPage::RxPage(QWidget* parent) : QWidget(parent) {
     radio_pick_ = new RadioPicker("RX radio (connected now)", true, s.value("rx/radio", "virtual").toString(),
                                   s.value("rx/uri").toString());
     port_ = new Picker("LimeSDR RX port", LIME_RX_PORTS, s.value("rx/port", "Auto").toString());
+    ant_ = new Picker("ANAN RX antenna", HPSDR_ANTENNAS, s.value("rx/hpsdr_ant", "ANT1").toString());
     gain_ = new Stepper(0, 70, 1, s.value("rx_gain", 30).toDouble(), " dB");
     // RTL-SDR crystal correction (no TCXO): shown with an RTL-SDR only
     ppm_ = new Stepper(-200, 200, 1, s.value("rx/ppm", 0).toDouble(), " ppm");
@@ -688,7 +694,7 @@ RxPage::RxPage(QWidget* parent) : QWidget(parent) {
     ml->addWidget(modAuto);
     connect(modAuto, &QPushButton::toggled, this, [](bool on) { settings().setValue("rx/mod_auto", on); });
     int r = 0;
-    for (auto p : QList<QPair<QString, QWidget*>>{{"Radio", radioRow(radio_pick_, port_)}, {"Freq", freq_}, {"Offset", offset_}, {"PPM", ppm_},
+    for (auto p : QList<QPair<QString, QWidget*>>{{"Radio", radioRow(radio_pick_, port_, ant_)}, {"Freq", freq_}, {"Offset", offset_}, {"PPM", ppm_},
                                                    {"Gain", gain_},
                                                    {"Mode", mode_}, {"kHz", bw_}, {"Mod", modRow}}) {
         grid->addWidget(p.second == ppm_ ? ppmLabel_ : rowLabel(p.first), r, 0);
@@ -711,9 +717,12 @@ RxPage::RxPage(QWidget* parent) : QWidget(parent) {
         double lo, hi;
         radioRange(radio_pick_->driver(), &lo, &hi);
         freq_->setRange(lo, hi, radioName(radio_pick_->driver()));
-        // an HPSDR radio's gain: a Hermes-Lite 2's / Radioberry's LNA, -12..+48 dB
+        // an HPSDR radio's gain: a Hermes-Lite 2's / Radioberry's LNA, -12..+48 dB; an
+        // ANAN's (protocol 2) 0-31 dB step attenuator, 31 = no attenuation
         if (radio_pick_->driver() == "hpsdr") gain_->setLimits(-12, 48);
+        else if (radio_pick_->driver() == "hpsdr2") gain_->setLimits(0, 31);
         else gain_->setLimits(0, 70);
+        ant_->setVisible(radio_pick_->driver() == "hpsdr2");
     };
     showRadio();
     connect(radio_pick_, &RadioPicker::radioChanged, this, [this, showRadio](const QString& d, const QString& uri) {
@@ -723,6 +732,7 @@ RxPage::RxPage(QWidget* parent) : QWidget(parent) {
         if (!freq_->inRange()) Notices::get().add("RX", freq_->outOfRange() + " -- set a new RX frequency");
     });
     connect(port_, &Picker::changed, this, [](const QString& v) { settings().setValue("rx/port", v); });
+    connect(ant_, &Picker::changed, this, [](const QString& v) { settings().setValue("rx/hpsdr_ant", v); });
     connect(freq_, &FreqButton::changed, this, [](double hz) { settings().setValue("rx/freq_hz", hz); });
     // RX gain: live -- the in-process receiver directly, the Python one through its file
     connect(gain_, &Stepper::changed, this, [this](double v) {
@@ -855,6 +865,7 @@ RxPage::RxPage(QWidget* parent) : QWidget(parent) {
     connect(freq_, &FreqButton::changed, this, &RxPage::markPending);
     connect(radio_pick_, &RadioPicker::radioChanged, this, &RxPage::markPending);
     connect(port_, &Picker::changed, this, &RxPage::markPending);
+    connect(ant_, &Picker::changed, this, &RxPage::markPending);
 }
 
 // a message the C++ player decoded: [4-byte UTC time][text]
@@ -2351,7 +2362,7 @@ ConfigPage::ConfigPage(QWidget* parent) : QWidget(parent) {
         QSettings& st = settings();
         // the sides that drive the LimeRFE: over USB any SoapySDR radio, on the header the LimeSDR
         const bool usb = st.value("rfe/link", "i2c").toString() == "usb";
-        auto drives = [usb](const QString& r) { return r == "lime" || (usb && r != "virtual" && r != "hpsdr" && r != "kiwi"); };
+        auto drives = [usb](const QString& r) { return r == "lime" || (usb && r != "virtual" && r != "hpsdr" && r != "hpsdr2" && r != "kiwi"); };
         const bool rl = drives(st.value("rx/radio").toString()), tl = drives(st.value("tx/radio").toString());
         const double rh = st.value("rx/freq_hz", DEFAULT_FREQ_HZ).toDouble(), th = st.value("tx/freq_hz", DEFAULT_FREQ_HZ).toDouble();
         QString r = bandName(rh), t = bandName(th);
