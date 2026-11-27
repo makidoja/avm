@@ -50,7 +50,7 @@ jobs:
           Move-Item $dir.FullName "$tp\ffmpeg"
           Set-Content "$tp\ffmpeg\VERSION" $asset.name
 
-      - name: Build (portable: any x86-64 CPU)
+      - name: Build (portable, any x86-64 CPU)
         shell: cmd
         env:
           AVM_BUILD_DIR: build-release
