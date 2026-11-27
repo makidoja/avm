@@ -1,9 +1,8 @@
 // hpsdr2.h -- an openHPSDR protocol 2 radio (Apache Labs ANAN-7000DLE / 8000DLE
 // (Orion MkII), ANAN-10/100 (Hermes), ANAN-200D (Orion), G2 (Saturn) and
-// similar) over the network: avm_rx --sdr hpsdr2. Receive only for now: the
-// PTT (MOX) bit, the PA enable and the TX drive are never set, and no TX IQ is
-// sent. (hpsdr_source.py is the Python receiver this came from; the packet
-// layouts and the filter-board words follow piHPSDR's new_protocol.c.)
+// similar) over the network: avm_rx / avm_tx --sdr hpsdr2. (hpsdr_source.py
+// is the Python receiver this came from; the packet layouts, the filter-board
+// words and the TX pacing follow piHPSDR's new_protocol.c / transmitter.c.)
 //
 // Protocol 2 has a port per kind of packet. The host sends, from ONE socket
 // (the radio answers the port the commands came from):
@@ -33,6 +32,22 @@
 // filters, and on ANT1-3 the receive path goes through the TX low-pass
 // filters, set by the receive frequency. The antenna: ANT1-3 (--sdr-antenna).
 //
+// Transmitting (TxSink): the waveform at 192 kS/s (the DUC's fixed rate) to
+// port 1029, 240 points of 24-bit I Q a packet. Paced by the radio's own
+// clock, as piHPSDR: the radio sends 64 mic samples (48 kS/s) a packet from
+// port 1026 while running, and each one is owed 4 TX points -- so its FIFO
+// never drifts empty or full (no mic packets: paced by this PC's clock).
+// MOX (high-priority byte 4 bit 1) is set while there's waveform, and held
+// MOX_HANG_S through a gap (zeros sent) so the T/R relay doesn't chatter.
+// I and Q go out swapped, as hpsdr1.h's (as I, Q the transmitted spectrum
+// came out mirrored there; piHPSDR treats both protocols alike).
+// The PA: off unless asked for (--hpsdr-pa: general packet byte 58, the
+// Alex T/R relay bits, both ADCs fully attenuated while keyed). With it off
+// the T/R relay stays at RX: no RF reaches the antenna jacks. Drive: --tx-gain
+// (dB, 0 = full) sets the drive level, 0-255, linear in amplitude. While
+// keyed the TX low-pass filter follows the TX frequency, and on Orion MkII /
+// Saturn ADC1's input is grounded (piHPSDR's ALEX1 "GND on TX").
+//
 // Gain: the 0-31 dB ADC step attenuator, gain 31 = no attenuation (as
 // hpsdr1.h's non-HL2 boards). Samples scaled to 16-bit full scale, as hpsdr1.h
 // (a weak signal at -90 dBFS of 24 bits sits under the sync search's reach).
@@ -48,6 +63,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -75,7 +91,12 @@
 namespace hpsdr2 {
 
 const int GENERAL_PORT = 1024, RX_SPECIFIC_PORT = 1025, TX_SPECIFIC_PORT = 1026, HIGH_PRIORITY_PORT = 1027;
-const int STATUS_FROM_RADIO = 1025, DDC0_FROM_RADIO = 1035;
+const int TX_IQ_PORT = 1029;
+const int STATUS_FROM_RADIO = 1025, MIC_FROM_RADIO = 1026, DDC0_FROM_RADIO = 1035;
+const double TX_RATE = 192000.0;
+const int TX_POINTS = 240;              // per TX IQ packet
+const double TX_LEAD_S = 0.2;           // waveform queued at most this far ahead
+const double MOX_HANG_S = 0.5;          // MOX held this long through a gap
 const double CLOCK_HZ = 122.88e6;
 const double RATES[] = {48000, 96000, 192000, 384000, 768000, 1536000};
 
@@ -98,7 +119,8 @@ inline std::string board_name(int id) {
 
 // the filter-board (Alex) bits (piHPSDR's alex.h)
 namespace alex {
-const uint32_t TX_ANTENNA_1 = 0x01000000;
+const uint32_t TX_ANTENNA_1 = 0x01000000, TX_RELAY = 0x08000000;
+const uint32_t GND_ON_TX = 0x00000100;      // Orion MkII / Saturn Alex1: ADC1's input grounded while keyed
 const uint32_t LPF_30_20 = 0x00100000, LPF_60_40 = 0x00200000, LPF_80 = 0x00400000, LPF_160 = 0x00800000,
                LPF_6_BYPASS = 0x20000000, LPF_12_10 = 0x40000000, LPF_17_15 = 0x80000000;
 const uint32_t HPF_13 = 0x02, HPF_20 = 0x04, PREAMP_6M = 0x08, HPF_9_5 = 0x10, HPF_6_5 = 0x20, HPF_1_5 = 0x40,
@@ -186,6 +208,52 @@ public:
     long long packets() const { return packets_; }
     bool running() const { return !stop_ && !failed_; }
 
+    // the transmitter: frequency, PA on, its antenna (1-3)
+    void attach_tx(double freq, bool pa, int ant) {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            tx_freq_ = freq;
+            tx_q_.clear();
+            tx_on_ = true;
+            keyed_ = false;
+            owed_ = 0;
+        }
+        pa_ = pa;
+        tx_ant_ = ant < 1 || ant > 3 ? 1 : ant;
+        general();                         // the PA enable
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        tx_specific();
+        high_priority();                   // run (unkeyed: MOX comes with the waveform)
+    }
+    void detach_tx() {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            tx_on_ = false;
+            keyed_ = false;
+            tx_q_.clear();
+        }
+        high_priority();                   // unkeyed, at once
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        high_priority();
+        general();                         // PA off again
+    }
+    void set_drive(int d) { drive_ = std::max(0, std::min(255, d)); high_priority(); }
+    int drive() const { return drive_; }
+    bool pa() const { return pa_; }
+    int tx_antenna() const { return tx_ant_; }
+    // queued; returns how many fitted (TX_LEAD_S waiting at most)
+    size_t tx_push(const std::complex<float>* x, size_t n) {
+        std::lock_guard<std::mutex> g(mu_);
+        size_t cap = (size_t)(TX_LEAD_S * TX_RATE);
+        size_t k = std::min(n, cap > tx_q_.size() ? cap - tx_q_.size() : 0);
+        tx_q_.insert(tx_q_.end(), x, x + k);
+        return k;
+    }
+    size_t tx_queued() { std::lock_guard<std::mutex> g(mu_); return tx_q_.size(); }
+    long long underruns() const { return underruns_; }
+    long long mic_packets() const { return mic_packets_; }
+    long long heard() const { return heard_; }     // packets of any kind from the radio
+
 private:
 #if defined(_WIN32)
     SOCKET S() const { return (SOCKET)sock_; }
@@ -198,11 +266,17 @@ private:
     std::atomic<bool> stop_{false}, failed_{false};
     std::mutex mu_;      // the receiver's settings
     std::mutex send_mu_; // the socket's sends and the sequence numbers
-    uint32_t seq_gen_ = 0, seq_rx_ = 0, seq_tx_ = 0, seq_hp_ = 0;
+    uint32_t seq_gen_ = 0, seq_rx_ = 0, seq_tx_ = 0, seq_hp_ = 0, seq_iq_ = 0;
     // (under mu_)
-    bool rx_on_ = false;
-    double rx_rate_ = 192000, rx_freq_ = 0;
+    bool rx_on_ = false, tx_on_ = false, keyed_ = false;
+    double rx_rate_ = 192000, rx_freq_ = 0, tx_freq_ = 0;
+    double owed_ = 0;                  // TX points owed to the radio (its mic clock)
+    std::chrono::steady_clock::time_point last_real_{};    // the last waveform point sent
     IqFn rx_fn_;
+    std::deque<std::complex<float>> tx_q_;
+    std::atomic<bool> pa_{false};
+    std::atomic<int> tx_ant_{1}, drive_{0};
+    std::atomic<long long> underruns_{0}, mic_packets_{0}, heard_{0};
     std::atomic<double> rx_gain_{31};
     std::atomic<int> antenna_{1};
     std::atomic<long long> packets_{0};
@@ -256,9 +330,11 @@ private:
         if (th_.joinable()) th_.join();
         {
             std::lock_guard<std::mutex> g(mu_);
-            rx_on_ = false;
+            rx_on_ = tx_on_ = keyed_ = false;
             rx_fn_ = nullptr;
+            tx_q_.clear();
         }
+        general();                         // PA off
         for (int i = 0; i < 3; ++i) {      // stopped now (the watchdog would, anyway)
             high_priority();
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -339,10 +415,12 @@ private:
         unsigned char b[60] = {};
         b[37] = 0x08;                      // frequencies as phase words
         b[38] = 0x01;                      // hardware watchdog on
-        b[58] = 0x00;                      // PA off
+        b[58] = pa_ && tx_on_now() ? 0x01 : 0x00;     // PA: only when asked for, and transmitting
         b[59] = orion2() ? 0x03 : 0x01;    // filter board words: Alex0 (and Alex1)
         send(b, sizeof b, seq_gen_, GENERAL_PORT);
     }
+
+    bool tx_on_now() { std::lock_guard<std::mutex> g(mu_); return tx_on_; }
 
     void rx_specific() {
         unsigned char b[1444] = {};
@@ -370,42 +448,91 @@ private:
         send(b, sizeof b, seq_tx_, TX_SPECIFIC_PORT);
     }
 
-    // run while a receiver is on (it streams only then)
+    // run while a receiver or the transmitter is on (it streams only then);
+    // MOX while keyed (see send_iq)
     void high_priority() {
-        double f;
-        bool run;
+        double rxf, txf;
+        bool run, rx, tx, mox;
         {
             std::lock_guard<std::mutex> g(mu_);
-            f = rx_freq_;
-            run = rx_on_;
+            rx = rx_on_;
+            tx = tx_on_;
+            mox = keyed_;
+            rxf = rx ? rx_freq_ : tx_freq_;    // (an unused side follows the other)
+            txf = tx ? tx_freq_ : rx_freq_;
+            run = rx || tx;
         }
+        const bool pa = pa_ && tx;
         unsigned char b[1444] = {};
-        b[4] = run ? 0x01 : 0x00;          // bit 0 run -- bit 1 (MOX) is never set
-        const uint32_t phase = (uint32_t)std::llround(f * 4294967296.0 / CLOCK_HZ);
-        be32(b + 9, phase);                // DDC0 (BRICK-style boards switch filters from it)
-        if (ddc() == 2) be32(b + 17, phase);   // DDC2
-        be32(b + 329, phase);              // DUC: here too (no TX), so the TX LPF follows
-        b[345] = 0;                        // TX drive 0
-        const uint32_t ant = alex::TX_ANTENNA_1 << (antenna_ - 1);
-        uint32_t alex0 = ant | alex::lpf(f), alex1 = 0;
+        b[4] = (run ? 0x01 : 0x00) | (mox ? 0x02 : 0x00);   // bit 0 run, bit 1 MOX
+        const uint32_t rxph = (uint32_t)std::llround(rxf * 4294967296.0 / CLOCK_HZ);
+        const uint32_t txph = (uint32_t)std::llround(txf * 4294967296.0 / CLOCK_HZ);
+        be32(b + 9, rxph);                 // DDC0 (BRICK-style boards switch filters from it)
+        if (ddc() == 2) be32(b + 17, rxph);    // DDC2
+        be32(b + 329, txph);               // DUC
+        b[345] = tx ? (unsigned char)drive_.load() : 0;     // TX drive
+        const uint32_t rx_ant = alex::TX_ANTENNA_1 << (antenna_ - 1);
+        const uint32_t tx_ant = alex::TX_ANTENNA_1 << (tx_ant_ - 1);
+        // Alex0: the antenna relays carry the RX antenna, the TX one while keyed
+        uint32_t alex0 = mox || !rx ? tx_ant : rx_ant, alex1 = 0;
         if (orion2()) {
-            alex0 |= alex::bpf(f);
-            alex1 = alex::bpf(0) | ant | alex::lpf(f);     // ADC1: unused, bypassed
+            // the RX band-pass by the receive frequency, the TX low-pass by the TX one
+            alex0 |= alex::bpf(rxf) | alex::lpf(txf);
+            alex1 = alex::bpf(0) | tx_ant | alex::lpf(txf);     // ADC1: unused, bypassed
+            if (pa) alex1 |= alex::TX_RELAY;
+            if (mox) alex1 |= alex::GND_ON_TX;
         } else {
-            alex0 |= alex::hpf(f);
+            // older boards: the RX path goes through the TX low-pass on ANT1-3,
+            // so it follows the RX frequency until keyed
+            alex0 |= alex::hpf(rxf) | alex::lpf(mox ? txf : rxf);
         }
+        if (mox && pa) alex0 |= alex::TX_RELAY;
         be32(b + 1432, alex0);
         be32(b + 1428, alex1);
         b[1442] = 31;                      // ADC1: unused, full attenuation
-        b[1443] = (unsigned char)attenuation();
+        b[1443] = (unsigned char)(mox && pa ? 31 : attenuation());     // ADC0 (full while the PA's keyed)
         send(b, sizeof b, seq_hp_, HIGH_PRIORITY_PORT);
+    }
+
+    // one TX IQ packet: the queue's next 240 points (zeros when short). MOX
+    // while there's waveform, held MOX_HANG_S through a gap; a change goes
+    // out at once in a high-priority packet
+    void send_iq(std::chrono::steady_clock::time_point now) {
+        std::complex<float> pts[TX_POINTS] = {};
+        size_t got = 0;
+        bool change = false, keyed;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (!tx_on_) return;
+            got = std::min(tx_q_.size(), (size_t)TX_POINTS);
+            for (size_t i = 0; i < got; ++i) pts[i] = tx_q_[i];
+            tx_q_.erase(tx_q_.begin(), tx_q_.begin() + got);
+            if (got) last_real_ = now;
+            if (keyed_ && got < (size_t)TX_POINTS) ++underruns_;
+            bool want = got > 0 || (keyed_ && now - last_real_ < std::chrono::duration<double>(MOX_HANG_S));
+            change = want != keyed_;
+            keyed_ = want;
+            keyed = keyed_;
+        }
+        if (change) high_priority();
+        if (!keyed) return;                // (unkeyed: nothing to send)
+        unsigned char b[4 + 6 * TX_POINTS] = {};
+        for (int i = 0; i < TX_POINTS; ++i) {
+            // sent Q, I (see the top)
+            int32_t iv = (int32_t)std::lround(std::max(-1.0f, std::min(1.0f, pts[i].real())) * 8388607.0f);
+            int32_t qv = (int32_t)std::lround(std::max(-1.0f, std::min(1.0f, pts[i].imag())) * 8388607.0f);
+            unsigned char* o = b + 4 + 6 * i;
+            o[0] = (unsigned char)(qv >> 16); o[1] = (unsigned char)(qv >> 8); o[2] = (unsigned char)qv;
+            o[3] = (unsigned char)(iv >> 16); o[4] = (unsigned char)(iv >> 8); o[5] = (unsigned char)iv;
+        }
+        send(b, sizeof b, seq_iq_, TX_IQ_PORT);
     }
 
     void run() {
         const float scale = 1.0f / 32768.0f;      // 16-bit full scale (see the top)
         auto now = std::chrono::steady_clock::now();
         auto last_data = now, last_push = now, last_overload = now - std::chrono::seconds(10);
-        auto last_hp = now, last_spec = now, last_gen = now;
+        auto last_hp = now, last_spec = now, last_gen = now, last_mic = now, last_pace = now, last_any = now;
         bool have_seq = false, fresh = true, rx_was = false;
         uint32_t last_seq = 0;
         long long gaps = 0;
@@ -418,12 +545,31 @@ private:
             if (now - last_hp >= std::chrono::milliseconds(100)) { high_priority(); last_hp = now; }
             if (now - last_spec >= std::chrono::milliseconds(200)) { rx_specific(); tx_specific(); last_spec = now; }
             if (now - last_gen >= std::chrono::milliseconds(800)) { general(); last_gen = now; }
-            bool rx;
+            bool rx, tx;
             double rate;
             {
                 std::lock_guard<std::mutex> g(mu_);
                 rx = rx_on_;
+                tx = tx_on_;
                 rate = rx_rate_;
+                if (!tx) owed_ = 0;
+            }
+            // TX pacing without mic packets (none for 200 ms): this PC's clock
+            if (tx && now - last_mic > std::chrono::milliseconds(200)) {
+                double owe;
+                {
+                    std::lock_guard<std::mutex> g(mu_);
+                    owed_ += std::chrono::duration<double>(now - last_pace).count() * TX_RATE;
+                    owe = owed_;
+                }
+                for (; owe >= TX_POINTS; owe -= TX_POINTS) send_iq(now);
+                std::lock_guard<std::mutex> g(mu_);
+                owed_ = std::min(owe, 4.0 * TX_POINTS);
+            }
+            last_pace = now;
+            if (tx && heard_ > 0 && now - last_any > std::chrono::seconds(2)) {
+                avm_logf("ERROR: HPSDR %s %s stopped responding (nothing for 2 s) -- TX stopped\n", board.c_str(), ip.c_str());
+                break;
             }
             if (rx && !rx_was) { fresh = true; have_seq = false; batch.clear(); last_data = now; }
             rx_was = rx;
@@ -441,6 +587,24 @@ private:
                 int n = (int)recvfrom(S(), (char*)b, sizeof b, 0, (sockaddr*)&from, &fl);
                 if (n <= 0 || from.sin_addr.s_addr != to_.sin_addr.s_addr) continue;
                 const int port = ntohs(from.sin_port);
+                last_any = now;
+                ++heard_;
+                if (port == MIC_FROM_RADIO) {
+                    // 64 mic samples at 48 kS/s: 256 TX points owed at 192 kS/s
+                    ++mic_packets_;
+                    last_mic = now;
+                    if (!tx) continue;
+                    double owe;
+                    {
+                        std::lock_guard<std::mutex> g(mu_);
+                        owed_ += 4.0 * 64;
+                        owe = owed_;
+                    }
+                    for (; owe >= TX_POINTS; owe -= TX_POINTS) send_iq(now);
+                    std::lock_guard<std::mutex> g(mu_);
+                    owed_ = owe;
+                    continue;
+                }
                 if (port == STATUS_FROM_RADIO) {
                     if (n > 5 && (b[5] & 0x01) && now - last_overload > std::chrono::seconds(5)) {
                         last_overload = now;
@@ -487,6 +651,8 @@ private:
         failed_ = true;
         std::lock_guard<std::mutex> g(mu_);
         if (rx_on_ && rx_fn_) rx_fn_(nullptr, 0, false);    // (the receiver: the radio stopped)
+        tx_on_ = keyed_ = false;
+        tx_q_.clear();
     }
 };
 
@@ -582,6 +748,87 @@ private:
     std::atomic<bool> stop_{false};
     bool got_ = false, failed_ = false, closed_ = false, attached_ = false;
     std::unique_ptr<sdr::FileWatcher> gain_watch_, offset_watch_;
+};
+
+// ---------------------------------------------------------------- transmitting
+class TxSink {
+public:
+    double rate = TX_RATE;
+    std::string error;
+
+    // pa: the ANAN's PA on (off: no RF at the antenna jacks); antenna "ANT1".."ANT3"
+    bool open(const std::string& uri, double freq_hz, double gain_db, const std::string& gain_file, bool pa,
+              const std::string& antenna) {
+        set_gain(gain_db);
+        radio_ = Radio::get(uri, &error);
+        if (!radio_) return false;
+        radio_->set_drive(drive_);
+        radio_->attach_tx(freq_hz, pa, RxSource::parse_antenna(antenna));
+        attached_ = true;
+        long long p0 = radio_->heard();
+        for (int i = 0; i < 150 && radio_->heard() == p0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (radio_->heard() == p0) {
+            error = "HPSDR " + radio_->ip + " sent nothing back -- is it on?";
+            close();
+            return false;
+        }
+        u0_ = radio_->underruns();
+        avm_logf("HPSDR TX: %s at %s (protocol 2), %.4f MHz, 192 kS/s, drive %d/255, ANT%d, PA %s%s\n",
+                 radio_->board.c_str(), radio_->ip.c_str(), freq_hz / 1e6, drive_, radio_->tx_antenna(),
+                 pa ? "ON" : "off", pa ? "" : " (no RF at the antenna jacks)");
+        if (!radio_->mic_packets())
+            avm_logf("HPSDR TX: no mic packets from the radio yet -- paced by this PC's clock until they come\n");
+        if (!gain_file.empty()) watch_.reset(new sdr::FileWatcher(gain_file, [this](double g) {
+            set_gain(g);
+            avm_logf("HPSDR TX drive %d/255\n", drive_);
+        }));
+        return true;
+    }
+
+    int drive() const { return drive_; }
+    // the gain: the drive level, linear in amplitude (0 dB = 255)
+    void set_gain(double db) {
+        db = std::min(0.0, db);
+        drive_ = (int)std::lround(std::max(0.0, std::min(255.0, 255.0 * std::pow(10.0, db / 20.0))));
+        if (radio_) radio_->set_drive(drive_);
+    }
+
+    // queued for the radio; blocks while more than TX_LEAD_S is waiting
+    void write(const std::complex<float>* x, size_t n) {
+        for (size_t i = 0; i < n && !closed_ && radio_->running();) {
+            size_t k = radio_->tx_push(x + i, n - i);
+            i += k;
+            if (!k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    // false once the radio has stopped (nothing back from it)
+    bool ok() const { return radio_ && radio_->running(); }
+
+    // everything queued sent
+    void drain() {
+        for (int i = 0; i < 400 && radio_ && radio_->running() && radio_->tx_queued(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    void close() {
+        if (closed_) return;
+        closed_ = true;
+        watch_.reset();
+        if (radio_ && attached_) {
+            radio_->detach_tx();
+            avm_logf("HPSDR TX: unkeyed, %lld underrun packet(s)\n", radio_->underruns() - u0_);
+        }
+        radio_.reset();         // (the last user closes the radio)
+    }
+    ~TxSink() { close(); }
+
+private:
+    std::shared_ptr<Radio> radio_;
+    int drive_ = 0;
+    bool closed_ = false, attached_ = false;
+    long long u0_ = 0;
+    std::unique_ptr<sdr::FileWatcher> watch_;
 };
 
 }  // namespace hpsdr2

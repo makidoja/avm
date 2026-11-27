@@ -91,7 +91,7 @@ int fragmentSize(double khz);
 void applyModeType(Segmented* mode, Segmented* bw, Segmented* mod);
 void enforceModeLimits(Segmented* mode, Segmented* bw, Segmented* mod);
 // a radio row: frequency, radio and (with a LimeSDR) its port, side by side
-QWidget* radioRow(RadioPicker* radio, Picker* port, Picker* port2 = nullptr);
+QWidget* radioRow(RadioPicker* radio, Picker* port, Picker* port2 = nullptr, Picker* port3 = nullptr);
 
 // Shared settings (QSettings: the registry on Windows, ~/.config on Linux;
 // an INI file instead after setSettingsFile, before the first use)
@@ -271,6 +271,8 @@ private:
     FreqButton* freq_;
     RadioPicker* radio_pick_;
     Picker* port_;
+    Picker* ant_;             // an ANAN's (protocol 2) TX antenna, ANT1-3 (shown with one)
+    Picker* pa_;              // an ANAN's PA: off (no RF at its antenna jacks) or on
     Stepper* gain_;
     static QString callsign();    // (set in Config)
     VideoView* preview_;

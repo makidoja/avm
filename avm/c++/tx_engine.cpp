@@ -26,6 +26,7 @@
 #include "sdr.h"
 #include "virtual_radio.h"
 #include "hpsdr1.h"
+#include "hpsdr2.h"
 #include "tdd.h"
 #include "avm_log.h"
 #include "tx_engine.h"
@@ -72,6 +73,7 @@ struct Args {
     int tx_queue_depth = 8;
     std::string gain_file;
     bool stream = false;
+    bool hpsdr_pa = false;       // --hpsdr-pa: an ANAN's (protocol 2) PA on (off: no RF at its antenna jacks)
     // --tdd-cycle-s: same-channel duplex (hf_ofdm_tx.py run_tdd)
     double tdd_cycle_s = 0, tdd_slot_s = 0, tdd_offset_s = 0;
     int tdd_station = 0;
@@ -273,6 +275,7 @@ struct Transmitter {
     sdr::TxSink* sink = nullptr;
     vradio::TxSink* vsink = nullptr;     // --sdr virtual
     hpsdr1::TxSink* hsink = nullptr;     // --sdr hpsdr (protocol 1: Hermes-Lite 2, Radioberry)
+    hpsdr2::TxSink* h2sink = nullptr;    // --sdr hpsdr2 (protocol 2: ANAN)
     bool tdd_out = false;                // --output tdd
     bool radio_lost = false;
     std::vector<cd> lo_table;
@@ -287,6 +290,16 @@ struct Transmitter {
             return;
         }
         if (vsink) { vsink->write(w.data(), w.size()); return; }
+        if (h2sink) {
+            std::vector<std::complex<float>> o(w.begin(), w.end());
+            h2sink->write(o.data(), o.size());
+            if (!h2sink->ok() && !radio_lost) {     // the radio stopped: TX ends
+                radio_lost = true;
+                avm_logf("ERROR: the radio stopped responding -- TX stopped\n");
+                stopping = true;
+            }
+            return;
+        }
         if (hsink) {
             std::vector<std::complex<float>> o(w.begin(), w.end());
             hsink->write(o.data(), o.size());
@@ -748,6 +761,7 @@ bool parse_args(int argc, const char* const* argv, Args& a) {
         else if (k == "--max-input-backlog") a.max_input_backlog = std::atoi(val().c_str());
         else if (k == "--tx-normalize") a.normalize = val();
         else if (k == "--stream") a.stream = true;
+        else if (k == "--hpsdr-pa") a.hpsdr_pa = true;
         else if (k == "--output") a.output = val();
         else if (k == "--sdr") a.sdr = val();
         else if (k == "--rf-freq") a.rf_freq = std::atof(val().c_str());
@@ -791,6 +805,7 @@ struct Engine {
     std::unique_ptr<sdr::TxSink> radio;
     std::unique_ptr<vradio::TxSink> vradio_;
     std::unique_ptr<hpsdr1::TxSink> hradio_;
+    std::unique_ptr<hpsdr2::TxSink> h2radio_;
     std::thread th;
     std::atomic<bool> stopping{false}, running{false};
 
@@ -816,9 +831,16 @@ struct Engine {
                 vradio_.reset(new vradio::TxSink(a.rf_freq, a.sample_rate ? a.sample_rate : m.fs));
                 return true;
             }
-            if (a.sdr == "hpsdr2") {    // protocol 2 (ANAN): receive only so far (hpsdr2.h)
-                avm_logf("ERROR: HPSDR protocol 2 (ANAN) radios can receive only in this version -- no TX yet\n");
-                return false;
+            if (a.sdr == "hpsdr2") {    // protocol 2 over the network (ANAN): its TX IQ is always 192 kS/s
+                h2radio_.reset(new hpsdr2::TxSink);
+                if (!h2radio_->open(a.uri, a.rf_freq, a.tx_gain, a.gain_file, a.hpsdr_pa, a.antenna)) {
+                    avm_logf("ERROR: %s\n", h2radio_->error.c_str());
+                    h2radio_.reset();
+                    return false;
+                }
+                a.sample_rate = h2radio_->rate;
+                a.lo_offset_hz = 0;
+                return true;
             }
             if (a.sdr == "hpsdr") {     // protocol 1 over the network: its TX IQ is always 48 kS/s
                 hradio_.reset(new hpsdr1::TxSink);
@@ -852,6 +874,7 @@ struct Engine {
             });
             tx.vsink = vradio_.get();
             tx.hsink = hradio_.get();
+            tx.h2sink = h2radio_.get();
             tx.tdd_out = a.output == "tdd";
             if (radio) {
                 tx.sink = radio.get();
@@ -865,6 +888,11 @@ struct Engine {
             tx.run_stream();
             if (radio && !stopping) radio->drain();
             if (hradio_ && !stopping) hradio_->drain();
+            if (h2radio_ && !stopping) h2radio_->drain();
+            // an HPSDR radio unkeyed (and an ANAN's PA off) as soon as the stream ends,
+            // not left to the destroy: avm_tx exits without one (its _Exit)
+            if (hradio_) hradio_->close();
+            if (h2radio_) h2radio_->close();
             running = false;
             if (cb.done && (!stopping || tx.radio_lost)) cb.done(cb.user);
         });
@@ -879,6 +907,7 @@ struct Engine {
         radio.reset();
         vradio_.reset();
         hradio_.reset();
+        h2radio_.reset();
     }
 };
 
@@ -912,9 +941,13 @@ AVM_TX_API void avm_tx_end_input(void* h) {
 
 AVM_TX_API void avm_tx_set_gain(void* h, double db) {
     txe::Engine* e = (txe::Engine*)h;
-    if (!e || (!e->radio && !e->hradio_)) return;
+    if (!e || (!e->radio && !e->hradio_ && !e->h2radio_)) return;
     txe::SinkScope scope(e->sink);
     if (e->radio) e->radio->set_gain(db);
+    else if (e->h2radio_) {      // an ANAN (protocol 2): its drive level, live
+        e->h2radio_->set_gain(db);
+        avm_logf("HPSDR TX drive %d/255\n", e->h2radio_->drive());
+    }
     else {      // an HPSDR radio (Radioberry, Hermes-Lite 2): its drive level, live
         e->hradio_->set_gain(db);
         avm_logf("HPSDR TX drive %d/255\n", e->hradio_->drive());

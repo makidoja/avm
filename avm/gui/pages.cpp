@@ -475,7 +475,7 @@ int fragmentSize(double khz) {
 }
 
 // the radio and (a LimeSDR's) its port, a row above the frequency's
-QWidget* radioRow(RadioPicker* radio, Picker* port, Picker* port2) {
+QWidget* radioRow(RadioPicker* radio, Picker* port, Picker* port2, Picker* port3) {
     auto* w = new QWidget;
     w->setObjectName("seg");
     auto* lay = new QHBoxLayout(w);
@@ -484,6 +484,7 @@ QWidget* radioRow(RadioPicker* radio, Picker* port, Picker* port2) {
     lay->addWidget(radio, 3);
     lay->addWidget(port, 2);
     if (port2) lay->addWidget(port2, 2);
+    if (port3) lay->addWidget(port3, 2);
     return w;
 }
 
@@ -492,6 +493,8 @@ static const QStringList LIME_TX_PORTS = {"Auto", "BAND1", "BAND2"};
 static const QStringList LIME_RX_PORTS = {"Auto", "LNAL", "LNAW", "LNAH"};
 // an ANAN's (protocol 2) antenna jacks
 static const QStringList HPSDR_ANTENNAS = {"ANT1", "ANT2", "ANT3"};
+// an ANAN's PA (TX): off by default -- no RF reaches its antenna jacks until it's on
+static const QStringList HPSDR_PA = {"PA off", "PA on"};
 static const double DEFAULT_FREQ_HZ = 146.5e6;
 // Portsdown 4's band codes for its direct bands (50, 71, 146 MHz, 70, 23, 13, 9 cm)
 #define BAND_GPIO_DEFAULT "8,0,1,2,3,11,13"
@@ -510,6 +513,7 @@ static QStringList radioArgs(const QString& dir, double khz, double hz, bool loO
     if (sdr == "lime" && port != "Auto") a << "--sdr-antenna" << port;
     // an ANAN (protocol 2): its antenna, ANT1-3
     if (sdr == "hpsdr2") a << "--sdr-antenna" << s.value(dir + "/hpsdr_ant", "ANT1").toString();
+    if (sdr == "hpsdr2" && dir == "tx" && s.value("tx/hpsdr_pa", "PA off").toString() == "PA on") a << "--hpsdr-pa";
     // a LimeRFE (Config, Lime RFE): its band, ports and mode set by the modems -- on a
     // LimeSDR's header, or over its own USB with any SoapySDR radio (a Pluto too)
     const bool rfeUsb = s.value("rfe/link", "i2c").toString() == "usb";
@@ -1510,9 +1514,11 @@ TxPage::TxPage(QWidget* parent) : QWidget(parent) {
     radio_pick_ = new RadioPicker("TX radio (connected now)", false, s.value("tx/radio", "virtual").toString(),
                                   s.value("tx/uri").toString());
     port_ = new Picker("LimeSDR TX port", LIME_TX_PORTS, s.value("tx/port", "Auto").toString());
+    ant_ = new Picker("ANAN TX antenna", HPSDR_ANTENNAS, s.value("tx/hpsdr_ant", "ANT1").toString());
+    pa_ = new Picker("ANAN PA", HPSDR_PA, s.value("tx/hpsdr_pa", "PA off").toString());
     gain_ = new Stepper(-89, 0, 1, s.value("tx_gain", -10).toDouble(), " dB");
     int r = 0;
-    for (auto p : QList<QPair<QString, QWidget*>>{{"Radio", radioRow(radio_pick_, port_)}, {"Freq", freq_}, {"TX gain", gain_},
+    for (auto p : QList<QPair<QString, QWidget*>>{{"Radio", radioRow(radio_pick_, port_, ant_, pa_)}, {"Freq", freq_}, {"TX gain", gain_},
                                                    {"Audio", audio_}, {"Mode", mode_}, {"kHz", bw_}, {"Mod", mod_}}) {
         grid->addWidget(rowLabel(p.first), r, 0);
         grid->addWidget(p.second, r++, 1);
@@ -1523,6 +1529,8 @@ TxPage::TxPage(QWidget* parent) : QWidget(parent) {
     updateFocusRow();
     auto showRadio = [this] {
         port_->setVisible(radio_pick_->driver() == "lime");
+        ant_->setVisible(radio_pick_->driver() == "hpsdr2");
+        pa_->setVisible(radio_pick_->driver() == "hpsdr2");
         double lo, hi;
         radioRange(radio_pick_->driver(), &lo, &hi);
         freq_->setRange(lo, hi, radioName(radio_pick_->driver()));
@@ -1535,6 +1543,13 @@ TxPage::TxPage(QWidget* parent) : QWidget(parent) {
         if (!freq_->inRange()) Notices::get().add("TX", freq_->outOfRange() + " -- set a new TX frequency");
     });
     connect(port_, &Picker::changed, this, [](const QString& v) { settings().setValue("tx/port", v); });
+    connect(ant_, &Picker::changed, this, [](const QString& v) { settings().setValue("tx/hpsdr_ant", v); });
+    connect(pa_, &Picker::changed, this, [](const QString& v) {
+        settings().setValue("tx/hpsdr_pa", v);
+        if (v == "PA on")
+            Notices::get().add("TX", "ANAN PA on: start with the TX gain low (-30 dB or so) and work up -- "
+                                     "AVM's OFDM peaks are far above what a power meter shows");
+    });
     connect(freq_, &FreqButton::changed, this, [](double hz) { settings().setValue("tx/freq_hz", hz); });
     // TX gain: live -- the in-process transmitter directly, the Python one through its file
     connect(gain_, &Stepper::changed, this, [this](double v) {
@@ -1582,7 +1597,7 @@ TxPage::TxPage(QWidget* parent) : QWidget(parent) {
         }
     });
     for (auto* w : {mode_, bw_, mod_, video_src_, audio_}) connect(w, &Segmented::changed, this, &TxPage::markPending);
-    for (auto* w : {res_, fps_, port_}) connect(w, &Picker::changed, this, &TxPage::markPending);
+    for (auto* w : {res_, fps_, port_, ant_, pa_}) connect(w, &Picker::changed, this, &TxPage::markPending);
     connect(freq_, &FreqButton::changed, this, &TxPage::markPending);
     connect(radio_pick_, &RadioPicker::radioChanged, this, &TxPage::markPending);
     // the picture being sent (the C++ chain), passed to the GUI thread

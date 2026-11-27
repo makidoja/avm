@@ -626,9 +626,8 @@ static QStringList findRadios(bool rx, QMap<QString, QPair<QString, QString>>* m
             (*meaning)[f[1]] = {f[0], f.value(2)};
         }
     }
-    // protocol 1 (hpsdr1.h: RX and TX) and protocol 2 (hpsdr2.h: RX only so far, so not offered for TX)
+    // protocol 1 (hpsdr1.h) and protocol 2 (hpsdr2.h: ANAN) radios, RX and TX
     for (const auto& [ip, board, busy, p2] : discoverHpsdr()) {
-        if (p2 && !rx) continue;
         QString l = QString("HPSDR %1 %2").arg(board, ip) + (p2 ? " (P2)" : "") + (busy ? " (in use)" : "");
         labels << l;
         (*meaning)[l] = {p2 ? "hpsdr2" : "hpsdr", ip};

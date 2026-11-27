@@ -54,7 +54,8 @@ static void usage() {
                  "  --fragment-size N  --fragment-gap-ms MS (default 300)  --sample-rate HZ (output rate)\n"
                  "  --amplitude A  --papr-db DB  --tx-warmup-s S (default 2)  --max-input-backlog N\n"
                  "  --tx-normalize per-fragment|fixed  --output pipe|pluto --sdr pluto|lime --rf-freq HZ\n"
-                 "  --tx-gain DB --gain-file F --lo-offset-hz HZ\n");
+                 "  --tx-gain DB --gain-file F --lo-offset-hz HZ\n"
+                 "  --sdr hpsdr2 (an ANAN, protocol 2): --sdr-antenna ANT1-3, --hpsdr-pa (its PA on)\n");
 }
 
 int main(int argc, char** argv) {
