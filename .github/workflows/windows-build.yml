@@ -41,8 +41,12 @@ jobs:
           git clone --depth 1 --branch 1.2.0 https://github.com/drowe67/codec2 "$tp\codec2"
           $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } `
                  https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest
-          $asset = $rel.assets | Where-Object { $_.name -match '^ffmpeg-n7\.1.*-win64-lgpl-shared-.*\.zip$' } | Select-Object -First 1
-          if (-not $asset) { throw "no FFmpeg n7.1 win64 LGPL shared build in BtbN's latest release" }
+          # a release-branch build (n7.x first, else the newest nX.Y), not the master snapshot
+          $cands = $rel.assets | Where-Object { $_.name -match '^ffmpeg-n\d+\.\d+.*-win64-lgpl-shared.*\.zip$' }
+          $cands | ForEach-Object { Write-Host "  offered: $($_.name)" }
+          $asset = ($cands | Where-Object { $_.name -match '^ffmpeg-n7\.' } | Sort-Object name -Descending | Select-Object -First 1)
+          if (-not $asset) { $asset = $cands | Sort-Object name | Select-Object -First 1 }
+          if (-not $asset) { throw "no FFmpeg win64 LGPL shared release build in BtbN's latest release" }
           Write-Host "FFmpeg: $($asset.name)"
           Invoke-WebRequest $asset.browser_download_url -OutFile ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
