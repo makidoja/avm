@@ -44,7 +44,10 @@
 // The PA: off unless asked for (--hpsdr-pa: general packet byte 58, the
 // Alex T/R relay bits, both ADCs fully attenuated while keyed). With it off
 // the T/R relay stays at RX: no RF reaches the antenna jacks. Drive: --tx-gain
-// (dB, 0 = full) sets the drive level, 0-255, linear in amplitude. While
+// (dB, 0 = full) sets the drive level, 0-255, as 255 x 10^(dB/40): on an
+// ANAN-7000DLE MkII the output power moved about twice as many dB as the
+// drive register (taken as linear in amplitude, 0 -> -8 dB: ~30 W -> ~1 W),
+// so this makes the TX gain's dB roughly the output power's. While
 // keyed the TX low-pass filter follows the TX frequency, and on Orion MkII /
 // Saturn ADC1's input is grounded (piHPSDR's ALEX1 "GND on TX").
 //
@@ -786,10 +789,11 @@ public:
     }
 
     int drive() const { return drive_; }
-    // the gain: the drive level, linear in amplitude (0 dB = 255)
+    // the gain: the drive level, 255 x 10^(dB/40) (0 dB = 255; see the top: the
+    // output power's dB follow the TX gain's)
     void set_gain(double db) {
         db = std::min(0.0, db);
-        drive_ = (int)std::lround(std::max(0.0, std::min(255.0, 255.0 * std::pow(10.0, db / 20.0))));
+        drive_ = (int)std::lround(std::max(0.0, std::min(255.0, 255.0 * std::pow(10.0, db / 40.0))));
         if (radio_) radio_->set_drive(drive_);
     }
 
