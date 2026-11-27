@@ -1,0 +1,75 @@
+# Builds AVM for Windows on GitHub's machines (no Qt needed on your PC).
+# Download: the repo's Actions tab -> the latest run -> Artifacts -> AVM-windows.
+#
+# The zip is a folder (avm_gui.exe, c++\avm.dll, the Qt / FFmpeg / Codec2 /
+# MinGW DLLs) that runs on its own for network radios (HPSDR, KiwiSDR). For
+# USB radios (Pluto, Lime, RTL-SDR...) it needs SoapySDR: unzip it over an
+# existing AVM install (%USERPROFILE%\avm\app) instead, which keeps those.
+# Same steps as gui\build.bat / package_windows.ps1 (portable build), without
+# the installer and SoapySDR.
+name: Windows build
+
+on:
+  push:
+    branches: [protocol2-rx, main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tools (aqt, Ninja)
+        run: pip install aqtinstall ninja
+
+      - name: Qt 6.8.3 (MinGW) and its MinGW 13.1 compiler, as build.bat expects
+        run: |
+          aqt install-qt windows desktop 6.8.3 win64_mingw -O "$env:USERPROFILE\Qt"
+          aqt install-tool windows desktop tools_mingw1310 qt.tools.win64_mingw1310 -O "$env:USERPROFILE\Qt"
+
+      - name: Third-party sources (Opus, Codec2) and FFmpeg (BtbN LGPL shared)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tp = "avm\gui\third_party"
+          git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus "$tp\opus"
+          git clone --depth 1 --branch 1.2.0 https://github.com/drowe67/codec2 "$tp\codec2"
+          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } `
+                 https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -match '^ffmpeg-n7\.1.*-win64-lgpl-shared-.*\.zip$' } | Select-Object -First 1
+          if (-not $asset) { throw "no FFmpeg n7.1 win64 LGPL shared build in BtbN's latest release" }
+          Write-Host "FFmpeg: $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
+          $dir = Get-ChildItem ffmpeg_tmp -Directory | Select-Object -First 1
+          Move-Item $dir.FullName "$tp\ffmpeg"
+          Set-Content "$tp\ffmpeg\VERSION" $asset.name
+
+      - name: Build (portable: any x86-64 CPU)
+        shell: cmd
+        env:
+          AVM_BUILD_DIR: build-release
+          AVM_CMAKE_ARGS: -DAVM_NATIVE=OFF -DCMAKE_C_COMPILER=gcc
+        run: call avm\gui\build.bat
+
+      - name: Gather
+        run: |
+          $out = "dist\AVM"
+          New-Item -ItemType Directory -Force $out, "$out\c++" | Out-Null
+          Get-ChildItem avm\gui\build-release | Where-Object {
+              $_.Name -notmatch '^(CMakeFiles|CMakeCache\.txt|cmake_install\.cmake|build\.ninja|\.ninja_.*|.*_autogen|third_party|CPack.*|avm_gui\.exe\.manifest)$'
+          } | Copy-Item -Destination $out -Recurse -Force
+          Copy-Item avm\c++\avm.dll "$out\c++\"
+          Copy-Item avm\VERSION, avm\mer_thresholds.json $out
+          Copy-Item avm\LICENSE "$out\LICENSE.txt"
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AVM-windows
+          path: dist/AVM
