@@ -1544,11 +1544,15 @@ TxPage::TxPage(QWidget* parent) : QWidget(parent) {
     });
     connect(port_, &Picker::changed, this, [](const QString& v) { settings().setValue("tx/port", v); });
     connect(ant_, &Picker::changed, this, [](const QString& v) { settings().setValue("tx/hpsdr_ant", v); });
-    connect(pa_, &Picker::changed, this, [](const QString& v) {
+    connect(pa_, &Picker::changed, this, [this](const QString& v) {
         settings().setValue("tx/hpsdr_pa", v);
-        if (v == "PA on")
-            Notices::get().add("TX", "ANAN PA on: start with the TX gain low (-30 dB or so) and work up -- "
-                                     "AVM's OFDM peaks are far above what a power meter shows");
+        // the PA on: the TX gain brought down to -30 dB first (full drive is far
+        // more than a 100 W PA should get with OFDM); worked up from there
+        if (v == "PA on" && gain_->value() > -30) {
+            gain_->setValue(-30, true);
+            Notices::get().add("TX", "ANAN PA on: TX gain set to -30 dB -- work up from there. "
+                                     "Keep the average well under the PA's rating: AVM's OFDM peaks are ~8 dB above it");
+        }
     });
     connect(freq_, &FreqButton::changed, this, [](double hz) { settings().setValue("tx/freq_hz", hz); });
     // TX gain: live -- the in-process transmitter directly, the Python one through its file
