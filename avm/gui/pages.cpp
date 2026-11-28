@@ -1546,12 +1546,12 @@ TxPage::TxPage(QWidget* parent) : QWidget(parent) {
     connect(ant_, &Picker::changed, this, [](const QString& v) { settings().setValue("tx/hpsdr_ant", v); });
     connect(pa_, &Picker::changed, this, [this](const QString& v) {
         settings().setValue("tx/hpsdr_pa", v);
-        // the PA on: the TX gain brought down to -30 dB first (full drive is far
-        // more than a 100 W PA should get with OFDM); worked up from there
-        if (v == "PA on" && gain_->value() > -30) {
-            gain_->setValue(-30, true);
-            Notices::get().add("TX", "ANAN PA on: TX gain set to -30 dB -- work up from there. "
-                                     "Keep the average well under the PA's rating: AVM's OFDM peaks are ~8 dB above it");
+        // the PA on: the TX gain brought down to -20 dB first (0 dB: ~30 W, hpsdr2.h's
+        // MAX_DRIVE); worked up from there
+        if (v == "PA on" && gain_->value() > -20) {
+            gain_->setValue(-20, true);
+            Notices::get().add("TX", "ANAN PA on: TX gain set to -20 dB (~0.3 W) -- work up from there; "
+                                     "0 dB is the most, ~30 W (less on 10 m)");
         }
     });
     connect(freq_, &FreqButton::changed, this, [](double hz) { settings().setValue("tx/freq_hz", hz); });

@@ -45,10 +45,9 @@
 // The PA: off unless asked for (--hpsdr-pa: general packet byte 58, the
 // Alex T/R relay bits, both ADCs fully attenuated while keyed). With it off
 // the T/R relay stays at RX: no RF reaches the antenna jacks. Drive: --tx-gain
-// (dB, 0 = full) sets the drive level, 0-255, linear in amplitude (as
-// piHPSDR), so the TX gain's dB are the output power's: measured on a
-// 7000DLE MkII (-10 dB 30 W, -12.5 dB 15 W on a lower band). Full drive
-// is far beyond what an OFDM signal should get from a 100 W PA. While
+// (dB, 0 = the most) sets the drive level, linear in amplitude (as piHPSDR),
+// so the TX gain's dB are the output power's; 0 dB is MAX_DRIVE (~30 W), not
+// full drive -- far beyond what an OFDM signal should get from a 100 W PA. While
 // keyed the TX low-pass filter follows the TX frequency, and on Orion MkII /
 // Saturn ADC1's input is grounded (piHPSDR's ALEX1 "GND on TX").
 //
@@ -101,6 +100,10 @@ const double TX_RATE = 192000.0;
 const int TX_POINTS = 240;              // per TX IQ packet
 const double TX_LEAD_S = 0.2;           // waveform queued at most this far ahead
 const double MOX_HANG_S = 0.5;          // MOX held this long through a gap
+// the drive level at 0 dB TX gain (of 255): ~30 W average from a 7000DLE MkII
+// with AVM's signal (measured: 30 W at drive 81, 15 W at 58, 50 W at 108 on a
+// lower HF band; less on 10 m) -- headroom for the OFDM peaks of a 100 W PA
+const int MAX_DRIVE = 81;
 const double CLOCK_HZ = 122.88e6;
 const double RATES[] = {48000, 96000, 192000, 384000, 768000, 1536000};
 
@@ -777,8 +780,8 @@ public:
             return false;
         }
         u0_ = radio_->underruns();
-        avm_logf("HPSDR TX: %s at %s (protocol 2), %.4f MHz, 192 kS/s, drive %d/255, ANT%d, PA %s%s\n",
-                 radio_->board.c_str(), radio_->ip.c_str(), freq_hz / 1e6, drive_, radio_->tx_antenna(),
+        avm_logf("HPSDR TX: %s at %s (protocol 2), %.4f MHz, 192 kS/s, drive %d/255 (at most %d, ~30 W), ANT%d, PA %s%s\n",
+                 radio_->board.c_str(), radio_->ip.c_str(), freq_hz / 1e6, drive_, MAX_DRIVE, radio_->tx_antenna(),
                  pa ? "ON" : "off", pa ? "" : " (no RF at the antenna jacks)");
         if (!radio_->mic_packets())
             avm_logf("HPSDR TX: no mic packets from the radio yet -- paced by this PC's clock until they come\n");
@@ -790,10 +793,10 @@ public:
     }
 
     int drive() const { return drive_; }
-    // the gain: the drive level, linear in amplitude (0 dB = 255; see the top)
+    // the gain: the drive level, linear in amplitude (0 dB = MAX_DRIVE; see the top)
     void set_gain(double db) {
         db = std::min(0.0, db);
-        drive_ = (int)std::lround(std::max(0.0, std::min(255.0, 255.0 * std::pow(10.0, db / 20.0))));
+        drive_ = (int)std::lround(std::max(0.0, std::min((double)MAX_DRIVE, MAX_DRIVE * std::pow(10.0, db / 20.0))));
         if (radio_) radio_->set_drive(drive_);
     }
 
